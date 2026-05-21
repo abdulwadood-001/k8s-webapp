@@ -1,0 +1,150 @@
+pipeline {
+    agent any
+
+    environment {
+        DOCKER_REGISTRY   = "docker.io"
+        DOCKER_USERNAME   = "abdulwadood001"
+        REPO_URL          = "https://github.com/abdulwadood-001/k8s-webapp.git"
+        IMAGE_NAME        = "${DOCKER_REGISTRY}/${DOCKER_USERNAME}/k8s-webapp"
+    }
+
+    stages {
+
+        // ─────────────────────────────────────────────
+        // Stage 1: Code Fetch
+        // ─────────────────────────────────────────────
+        stage('Code Fetch') {
+            steps {
+                echo "Fetching code from GitHub..."
+                git branch: 'main',
+                    credentialsId: 'github-pat',
+                    url: "${REPO_URL}"
+                sh 'ls -la'
+            }
+        }
+
+        // ─────────────────────────────────────────────
+        // Stage 2: Docker Image Creation
+        // ─────────────────────────────────────────────
+        stage('Docker Image Creation') {
+            steps {
+                echo "Building Docker image..."
+                dir('app') {
+                    sh """
+                        docker build -t ${IMAGE_NAME}:${BUILD_NUMBER} .
+                        docker tag  ${IMAGE_NAME}:${BUILD_NUMBER} ${IMAGE_NAME}:latest
+                    """
+                }
+            }
+        }
+
+        // ─────────────────────────────────────────────
+        // Stage 3: Push to DockerHub
+        // ─────────────────────────────────────────────
+        stage('Push to DockerHub') {
+            steps {
+                echo "Pushing Docker image to DockerHub..."
+                withCredentials([usernamePassword(
+                    credentialsId: 'dockerhub-creds',
+                    usernameVariable: 'DOCKERHUB_USERNAME',
+                    passwordVariable: 'DOCKERHUB_PASSWORD'
+                )]) {
+                    sh """
+                        echo \$DOCKERHUB_PASSWORD | docker login -u \$DOCKERHUB_USERNAME --password-stdin
+                        docker push ${IMAGE_NAME}:${BUILD_NUMBER}
+                        docker push ${IMAGE_NAME}:latest
+                    """
+                }
+            }
+        }
+
+        // ─────────────────────────────────────────────
+        // Stage 4: Kubernetes Deployment
+        // ─────────────────────────────────────────────
+        stage('Kubernetes Deployment') {
+            steps {
+                echo "Deploying to Kubernetes..."
+                sh """
+                    # Apply PVC first
+                    kubectl apply -f k8s/db-pvc.yaml
+
+                    # Deploy PostgreSQL
+                    kubectl apply -f k8s/db-deployment.yml
+
+                    # Update web-deployment image tag to this build
+                    sed -i "s|${IMAGE_NAME}:latest|${IMAGE_NAME}:${BUILD_NUMBER}|g" k8s/web-deployment.yml
+
+                    # Deploy web app and its service
+                    kubectl apply -f k8s/web-deployment.yml
+                    kubectl apply -f k8s/web-service.yml
+                    kubectl apply -f k8s/web-hpa.yml
+
+                    # Wait for rollout
+                    kubectl rollout status deployment/k8s-webapp --timeout=120s
+
+                    echo "=== Pods ==="
+                    kubectl get pods -l app=k8s-webapp
+
+                    echo "=== Services ==="
+                    kubectl get svc k8s-webapp-svc
+                """
+            }
+        }
+
+        // ─────────────────────────────────────────────
+        // Stage 5: Prometheus / Grafana Setup
+        // ─────────────────────────────────────────────
+        stage('Prometheus/Grafana Setup') {
+            steps {
+                echo "Setting up monitoring stack..."
+                sh '''
+                    # Add Helm repos
+                    helm repo add prometheus-community https://prometheus-community.github.io/helm-charts
+                    helm repo add grafana             https://grafana.github.io/helm-charts
+                    helm repo update
+
+                    # Create monitoring namespace if it doesn't exist
+                    kubectl get namespace monitoring 2>/dev/null || kubectl create namespace monitoring
+
+                    # Install Prometheus (skip if already installed)
+                    if ! helm status prometheus -n monitoring > /dev/null 2>&1; then
+                        helm install prometheus prometheus-community/prometheus \
+                            --namespace monitoring \
+                            --set server.service.type=NodePort
+                    else
+                        echo "Prometheus already installed — skipping."
+                    fi
+
+                    # Install Grafana (skip if already installed)
+                    if ! helm status grafana -n monitoring > /dev/null 2>&1; then
+                        helm install grafana grafana/grafana \
+                            --namespace monitoring \
+                            --set service.type=NodePort \
+                            --set adminPassword=admin123
+                    else
+                        echo "Grafana already installed — skipping."
+                    fi
+
+                    echo "=== Monitoring pods ==="
+                    kubectl get pods -n monitoring
+
+                    echo "=== Monitoring services ==="
+                    kubectl get svc   -n monitoring
+                '''
+            }
+        }
+    }
+
+    post {
+        success {
+            echo "Pipeline completed successfully!"
+        }
+        failure {
+            echo "Pipeline failed. Check logs above."
+        }
+        always {
+            // Clean up local docker images to save disk space
+            sh "docker rmi ${IMAGE_NAME}:${BUILD_NUMBER} || true"
+        }
+    }
+}
